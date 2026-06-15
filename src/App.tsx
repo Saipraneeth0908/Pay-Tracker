@@ -1,488 +1,593 @@
-import { useState, useEffect } from 'react';
+import { useState, useMemo } from 'react';
 import {
-  Settings,
-  WorkEntryWithDetails,
-  Payment,
-  ActiveRoute,
-  ParsedWorkDay
-} from './types';
-import { DateTimeUtils } from './utils/dateTime';
-import { calculateDashboardMetrics } from './utils/metrics';
-
-// Component Screens Imports
-import { DashboardView } from './components/DashboardView';
-import { AddWorkEntryView } from './components/AddWorkEntryView';
-import { WorkEntryListView } from './components/WorkEntryListView';
-import { PaymentsView } from './components/PaymentsView';
-import { PayPeriodSummaryView } from './components/PayPeriodSummaryView';
-import { SettingsView } from './components/SettingsView';
-import { SmartImportView } from './components/SmartImportView';
-
-// Standard Lucide icons
-import {
-  Home,
-  PlusCircle,
-  Calendar,
-  DollarSign,
-  Settings as SettingsIcon,
-  BrainCircuit,
-  PieChart
+  Clock, DollarSign, Plus, Trash2, ChevronDown, ChevronUp,
+  BarChart2, CreditCard, Settings, X, Check, AlertCircle
 } from 'lucide-react';
 
-const STORAGE_KEYS = {
-  SETTINGS: 'paytrack_settings',
-  ENTRIES: 'paytrack_entries',
-  PAYMENTS: 'paytrack_payments',
-  SEED_VERSION: 'paytrack_seed_v1'
+// ─── Types ────────────────────────────────────────────────────────────────────
+
+interface WorkEntry {
+  id: string;
+  date: string;
+  startTime: string;
+  endTime: string;
+  rate: 'standard' | 'alone';
+  notes: string;
+  expenses: number;
+}
+
+interface Payment {
+  id: string;
+  date: string;
+  amount: number;
+  note: string;
+}
+
+interface Settings {
+  standardRate: number;
+  aloneRate: number;
+  overtimeAfter: number;
+  overtimeMultiplier: number;
+  rounding: 'exact' | 'two' | 'quarter';
+}
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+function parseHours(start: string, end: string, rounding: Settings['rounding']): number {
+  const toMins = (t: string) => {
+    const [h, m] = t.split(':').map(Number);
+    return h * 60 + m;
+  };
+  let diff = toMins(end) - toMins(start);
+  if (diff < 0) diff += 1440; // overnight
+  let hrs = diff / 60;
+  if (rounding === 'two') hrs = Math.round(hrs * 100) / 100;
+  if (rounding === 'quarter') hrs = Math.round(hrs * 4) / 4;
+  return hrs;
+}
+
+function calcPay(entry: WorkEntry, settings: Settings, weekHours: number): number {
+  const hrs = parseHours(entry.startTime, entry.endTime, settings.rounding);
+  const rate = entry.rate === 'alone' ? settings.aloneRate : settings.standardRate;
+  const regularHrs = Math.max(0, Math.min(hrs, Math.max(0, settings.overtimeAfter - weekHours)));
+  const otHrs = Math.max(0, hrs - regularHrs);
+  return regularHrs * rate + otHrs * rate * settings.overtimeMultiplier + entry.expenses;
+}
+
+function fmt(n: number) {
+  return n.toLocaleString('en-US', { style: 'currency', currency: 'USD' });
+}
+
+function uid() {
+  return Math.random().toString(36).slice(2, 10);
+}
+
+// ─── Modal ────────────────────────────────────────────────────────────────────
+
+function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
+  return (
+    <div style={{
+      position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.7)',
+      display: 'flex', alignItems: 'center', justifyContent: 'center',
+      zIndex: 100, padding: '16px'
+    }}>
+      <div style={{
+        background: 'var(--surface)', borderRadius: 16, width: '100%', maxWidth: 480,
+        border: '1px solid var(--border)', overflow: 'hidden'
+      }}>
+        <div style={{
+          display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+          padding: '20px 24px', borderBottom: '1px solid var(--border)'
+        }}>
+          <h2 style={{ fontSize: 18 }}>{title}</h2>
+          <button onClick={onClose} style={{
+            background: 'var(--surface2)', color: 'var(--muted)', borderRadius: 8,
+            padding: '6px', display: 'flex', alignItems: 'center'
+          }}>
+            <X size={16} />
+          </button>
+        </div>
+        <div style={{ padding: '24px' }}>{children}</div>
+      </div>
+    </div>
+  );
+}
+
+// ─── Field ────────────────────────────────────────────────────────────────────
+
+function Field({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <div style={{ marginBottom: 16 }}>
+      <label style={{ display: 'block', color: 'var(--muted)', marginBottom: 6, fontSize: 12, fontWeight: 500, textTransform: 'uppercase', letterSpacing: '0.05em' }}>{label}</label>
+      {children}
+    </div>
+  );
+}
+
+const inputStyle: React.CSSProperties = {
+  width: '100%', background: 'var(--surface2)', border: '1px solid var(--border)',
+  borderRadius: 8, padding: '10px 12px', color: 'var(--text)', fontSize: 14,
 };
 
-const DEFAULT_SETTINGS: Settings = {
-  id: 1,
-  normalHourlyRate: 11.0,
-  aloneHourlyRate: 15.0,
-  defaultCurrencySymbol: '$',
-  roundingMethod: 'exact',
-  defaultPayPeriodType: 'weekly'
+// ─── App ──────────────────────────────────────────────────────────────────────
+
+const TABS = ['dashboard', 'entries', 'payments', 'settings'] as const;
+type Tab = typeof TABS[number];
+
+const defaultSettings: Settings = {
+  standardRate: 11,
+  aloneRate: 15,
+  overtimeAfter: 40,
+  overtimeMultiplier: 1.5,
+  rounding: 'two',
 };
 
 export default function App() {
-  // 1. Storage & State Management
-  const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
-  const [workEntries, setWorkEntries] = useState<WorkEntryWithDetails[]>([]);
-  const [payments, setPayments] = useState<Payment[]>([]);
-  const [activeRoute, setActiveRoute] = useState<ActiveRoute>('home');
-  const [editingEntry, setEditingEntry] = useState<WorkEntryWithDetails | null>(null);
+  const [tab, setTab] = useState<Tab>('dashboard');
+  const [entries, setEntries] = useState<WorkEntry[]>([
+    { id: uid(), date: '2025-06-09', startTime: '09:00', endTime: '17:00', rate: 'standard', notes: 'Regular shift', expenses: 0 },
+    { id: uid(), date: '2025-06-10', startTime: '08:00', endTime: '18:00', rate: 'alone', notes: 'Solo shift', expenses: 5 },
+    { id: uid(), date: '2025-06-11', startTime: '10:00', endTime: '16:00', rate: 'standard', notes: '', expenses: 0 },
+  ]);
+  const [payments, setPayments] = useState<Payment[]>([
+    { id: uid(), date: '2025-06-10', amount: 88, note: 'Partial payment' },
+  ]);
+  const [settings, setSettings] = useState<Settings>(defaultSettings);
+  const [showAddEntry, setShowAddEntry] = useState(false);
+  const [showAddPayment, setShowAddPayment] = useState(false);
+  const [expandedEntry, setExpandedEntry] = useState<string | null>(null);
 
-  // Initialize & Seed Database
-  useEffect(() => {
-    // 1. Get settings
-    const savedSettings = localStorage.getItem(STORAGE_KEYS.SETTINGS);
-    if (savedSettings) {
-      try {
-        setSettings(JSON.parse(savedSettings));
-      } catch {
-        // ignore fallback
-      }
-    } else {
-      localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(DEFAULT_SETTINGS));
-    }
+  // ── Derived ──
 
-    // 2. Check for seeding
-    const seeded = localStorage.getItem(STORAGE_KEYS.SEED_VERSION);
-    let initialEntries: WorkEntryWithDetails[] = [];
-    let initialPayments: Payment[] = [];
+  const totalHours = useMemo(() => entries.reduce((sum, e) =>
+    sum + parseHours(e.startTime, e.endTime, settings.rounding), 0), [entries, settings]);
 
-    if (!seeded) {
-      // Create interesting mock seed data representing actual daily logs, split shifts and extra expenses
-      const today = new Date();
-      const formatOffset = (days: number) => {
-        const d = new Date();
-        d.setDate(today.getDate() - days);
-        const y = d.getFullYear();
-        const m = String(d.getMonth() + 1).padStart(2, '0');
-        const dayIdx = String(d.getDate()).padStart(2, '0');
-        return `${y}-${m}-${dayIdx}`;
-      };
+  const totalGross = useMemo(() => {
+    let weekHours = 0;
+    return entries.reduce((sum, e) => {
+      const pay = calcPay(e, settings, weekHours);
+      weekHours += parseHours(e.startTime, e.endTime, settings.rounding);
+      return sum + pay;
+    }, 0);
+  }, [entries, settings]);
 
-      initialEntries = [
-        {
-          entry: {
-            id: 'mock_1',
-            date: formatOffset(4),
-            dayOfWeek: DateTimeUtils.getDayOfWeek(formatOffset(4)),
-            isAlone: false,
-            hourlyRate: 11.0,
-            notes: 'Completed main warehouse stock sorting'
-          },
-          shifts: [
-            { id: 'sh_1_1', workEntryId: 'mock_1', startTime: '09:00', endTime: '12:00' },
-            { id: 'sh_1_2', workEntryId: 'mock_1', startTime: '13:00', endTime: '17:00' }
-          ],
-          miscellaneous: [
-            { id: 'misc_1_1', workEntryId: 'mock_1', description: 'Bag charge & coffee support', amount: 5.50 }
-          ]
-        },
-        {
-          entry: {
-            id: 'mock_2',
-            date: formatOffset(3),
-            dayOfWeek: DateTimeUtils.getDayOfWeek(formatOffset(3)),
-            isAlone: true,
-            hourlyRate: 15.0,
-            notes: 'Alone Shift - premium rate applied. Replenishing storefront bags.'
-          },
-          shifts: [
-            { id: 'sh_2_1', workEntryId: 'mock_2', startTime: '18:00', endTime: '22:30' }
-          ],
-          miscellaneous: []
-        },
-        {
-          entry: {
-            id: 'mock_3',
-            date: formatOffset(1),
-            dayOfWeek: DateTimeUtils.getDayOfWeek(formatOffset(1)),
-            isAlone: false,
-            hourlyRate: 11.0,
-            notes: 'Assisting cashier terminal layout operations.'
-          },
-          shifts: [
-            { id: 'sh_3_1', workEntryId: 'mock_3', startTime: '08:30', endTime: '16:30' }
-          ],
-          miscellaneous: [
-            { id: 'misc_3_1', workEntryId: 'mock_3', description: 'Bought ice & bakery supplies', amount: 12.00 }
-          ]
-        }
-      ];
+  const totalPaid = useMemo(() => payments.reduce((s, p) => s + p.amount, 0), [payments]);
+  const totalExpenses = useMemo(() => entries.reduce((s, e) => s + e.expenses, 0), [entries]);
+  const remaining = totalGross - totalPaid;
 
-      initialPayments = [
-        {
-          id: 'pay_1',
-          paymentDate: formatOffset(2),
-          payPeriodStartDate: formatOffset(5),
-          payPeriodEndDate: formatOffset(2),
-          amountPaid: 80.00,
-          notes: 'Standard bank direct wage transfer'
-        }
-      ];
+  // ── Add Entry ──
 
-      localStorage.setItem(STORAGE_KEYS.ENTRIES, JSON.stringify(initialEntries));
-      localStorage.setItem(STORAGE_KEYS.PAYMENTS, JSON.stringify(initialPayments));
-      localStorage.setItem(STORAGE_KEYS.SEED_VERSION, 'true');
+  const [newEntry, setNewEntry] = useState<Omit<WorkEntry, 'id'>>({
+    date: new Date().toISOString().slice(0, 10),
+    startTime: '09:00', endTime: '17:00',
+    rate: 'standard', notes: '', expenses: 0
+  });
 
-      setWorkEntries(initialEntries);
-      setPayments(initialPayments);
-    } else {
-      const savedEntries = localStorage.getItem(STORAGE_KEYS.ENTRIES);
-      const savedPayments = localStorage.getItem(STORAGE_KEYS.PAYMENTS);
-      if (savedEntries) {
-        try {
-          setWorkEntries(JSON.parse(savedEntries));
-        } catch {
-          // empty
-        }
-      }
-      if (savedPayments) {
-        try {
-          setPayments(JSON.parse(savedPayments));
-        } catch {
-          // empty
-        }
-      }
-    }
-  }, []);
-
-  // Save changes to localStorage helper
-  const updateEntriesState = (newEntries: WorkEntryWithDetails[]) => {
-    setWorkEntries(newEntries);
-    localStorage.setItem(STORAGE_KEYS.ENTRIES, JSON.stringify(newEntries));
+  const handleAddEntry = () => {
+    setEntries(prev => [...prev, { ...newEntry, id: uid() }]);
+    setShowAddEntry(false);
+    setNewEntry({ date: new Date().toISOString().slice(0, 10), startTime: '09:00', endTime: '17:00', rate: 'standard', notes: '', expenses: 0 });
   };
 
-  const updatePaymentsState = (newPayments: Payment[]) => {
-    setPayments(newPayments);
-    localStorage.setItem(STORAGE_KEYS.PAYMENTS, JSON.stringify(newPayments));
+  // ── Add Payment ──
+
+  const [newPayment, setNewPayment] = useState({ date: new Date().toISOString().slice(0, 10), amount: '', note: '' });
+
+  const handleAddPayment = () => {
+    if (!newPayment.amount) return;
+    setPayments(prev => [...prev, { ...newPayment, amount: parseFloat(newPayment.amount), id: uid() }]);
+    setShowAddPayment(false);
+    setNewPayment({ date: new Date().toISOString().slice(0, 10), amount: '', note: '' });
   };
 
-  // 2. Action handlers
-  const handleSaveSettings = (updated: Settings) => {
-    setSettings(updated);
-    localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(updated));
-  };
-
-  const handleSaveWorkEntry = (
-    date: string,
-    isAlone: boolean,
-    hourlyRate: number,
-    notes: string,
-    shifts: { startTime: string; endTime: string }[],
-    miscellaneous: { description: string; amount: number }[]
-  ) => {
-    const entryId = editingEntry ? editingEntry.entry.id : `entry_${Date.now()}`;
-    const dayOfWeek = DateTimeUtils.getDayOfWeek(date);
-
-    const updatedEntry: WorkEntryWithDetails = {
-      entry: {
-        id: entryId,
-        date,
-        dayOfWeek,
-        isAlone,
-        hourlyRate,
-        notes
-      },
-      shifts: shifts.map((sh, idx) => ({
-        id: `shift_${entryId}_${idx}`,
-        workEntryId: entryId,
-        startTime: sh.startTime,
-        endTime: sh.endTime
-      })),
-      miscellaneous: miscellaneous.map((m, idx) => ({
-        id: `misc_${entryId}_${idx}`,
-        workEntryId: entryId,
-        description: m.description,
-        amount: m.amount
-      }))
-    };
-
-    let updatedList: WorkEntryWithDetails[];
-    if (editingEntry) {
-      updatedList = workEntries.map(item => item.entry.id === entryId ? updatedEntry : item);
-    } else {
-      updatedList = [...workEntries, updatedEntry];
-    }
-
-    updateEntriesState(updatedList);
-    setEditingEntry(null);
-    setActiveRoute('entries');
-  };
-
-  const handleDeleteWorkEntry = (id: string) => {
-    const confirmDelete = window.confirm('Are you sure you want to delete this work entry?');
-    if (confirmDelete) {
-      const filtered = workEntries.filter(item => item.entry.id !== id);
-      updateEntriesState(filtered);
-    }
-  };
-
-  const handleAddPayment = (
-    paymentDate: string,
-    startDate: string,
-    endDate: string,
-    amount: number,
-    notes: string
-  ) => {
-    const newPayment: Payment = {
-      id: `pay_${Date.now()}`,
-      paymentDate,
-      payPeriodStartDate: startDate,
-      payPeriodEndDate: endDate,
-      amountPaid: amount,
-      notes
-    };
-    updatePaymentsState([...payments, newPayment]);
-  };
-
-  const handleDeletePayment = (id: string) => {
-    const confirmDelete = window.confirm('Are you sure you want to delete this payment receipt?');
-    if (confirmDelete) {
-      const filtered = payments.filter(p => p.id !== id);
-      updatePaymentsState(filtered);
-    }
-  };
-
-  const handleImportSmartBulk = (validParsedDays: ParsedWorkDay[]) => {
-    const newAddedEntries: WorkEntryWithDetails[] = validParsedDays.map((day, idx) => {
-      const entryId = `imported_${Date.now()}_${idx}`;
-      return {
-        entry: {
-          id: entryId,
-          date: day.date,
-          dayOfWeek: day.dayOfWeek,
-          isAlone: day.isAlone,
-          hourlyRate: day.isAlone ? settings.aloneHourlyRate : settings.normalHourlyRate,
-          notes: day.notes || 'Smart notes bulk imported entry.'
-        },
-        shifts: day.shifts.map((sh, sidx) => ({
-          id: `shift_${entryId}_${sidx}`,
-          workEntryId: entryId,
-          startTime: sh.startTime,
-          endTime: sh.endTime
-        })),
-        miscellaneous: []
-      };
-    });
-
-    updateEntriesState([...workEntries, ...newAddedEntries]);
-  };
-
-  // Compute live statistics helper
-  const metrics = calculateDashboardMetrics(workEntries, payments, settings);
-
-  // 3. Render routing container
-  const renderActiveScreen = () => {
-    switch (activeRoute) {
-      case 'home':
-        return (
-          <DashboardView
-            metrics={metrics}
-            settings={settings}
-            onNavigate={(route: ActiveRoute) => setActiveRoute(route)}
-          />
-        );
-      case 'add_entry':
-        return (
-          <AddWorkEntryView
-            settings={settings}
-            editingEntry={editingEntry}
-            onSave={handleSaveWorkEntry}
-            onCancel={() => {
-              setEditingEntry(null);
-              setActiveRoute('entries');
-            }}
-          />
-        );
-      case 'entries':
-        return (
-          <WorkEntryListView
-            entries={workEntries}
-            settings={settings}
-            onEdit={(entry) => {
-              setEditingEntry(entry);
-              setActiveRoute('add_entry');
-            }}
-            onDelete={handleDeleteWorkEntry}
-          />
-        );
-      case 'payments':
-        return (
-          <PaymentsView
-            payments={payments}
-            workEntries={workEntries}
-            settings={settings}
-            onAddPayment={handleAddPayment}
-            onDeletePayment={handleDeletePayment}
-          />
-        );
-      case 'settings':
-        return (
-          <SettingsView
-            settings={settings}
-            onSaveSettings={handleSaveSettings}
-          />
-        );
-      case 'summary':
-        return (
-          <PayPeriodSummaryView
-            workEntries={workEntries}
-            settings={settings}
-          />
-        );
-      case 'smart_import':
-        return (
-          <SmartImportView
-            settings={settings}
-            onImportBulk={handleImportSmartBulk}
-            onDone={() => setActiveRoute('entries')}
-          />
-        );
-      default:
-        return <div className="text-gray-500 font-mono text-center my-10">404 View missing</div>;
-    }
-  };
+  // ─── Render ──────────────────────────────────────────────────────────────
 
   return (
-    <div className="min-h-screen bg-slate-50 text-gray-800 flex flex-col items-center">
-      {/* Background ambient decorative shapes for the glassmorphic feeling */}
-      <div className="fixed inset-0 pointer-events-none overflow-hidden z-0">
-        <div className="absolute top-[-20%] left-[-10%] w-[60%] h-[50%] rounded-full bg-blue-200/50 blur-[130px]" />
-        <div className="absolute bottom-[10%] right-[-10%] w-[50%] h-[60%] rounded-full bg-orange-100/60 blur-[120px]" />
-        <div className="absolute top-[40%] right-[20%] w-[35%] h-[40%] rounded-full bg-purple-100/40 blur-[110px]" />
+    <div style={{ maxWidth: 720, margin: '0 auto', padding: '0 0 80px 0' }}>
+
+      {/* Header */}
+      <div style={{
+        padding: '24px 24px 0', display: 'flex', alignItems: 'center',
+        justifyContent: 'space-between'
+      }}>
+        <div>
+          <h1 style={{ fontSize: 22, fontWeight: 700, color: 'var(--text)' }}>
+            <span style={{ color: 'var(--accent)' }}>Pay</span>Track
+          </h1>
+          <p style={{ color: 'var(--muted)', fontSize: 12, marginTop: 2 }}>Work hours & pay tracker</p>
+        </div>
+        <div style={{
+          background: remaining > 0 ? 'rgba(124,106,247,0.15)' : 'rgba(79,209,176,0.15)',
+          border: `1px solid ${remaining > 0 ? 'var(--accent)' : 'var(--green)'}`,
+          borderRadius: 10, padding: '8px 14px', textAlign: 'right'
+        }}>
+          <div style={{ fontSize: 11, color: 'var(--muted)', marginBottom: 2 }}>Outstanding</div>
+          <div style={{ fontWeight: 700, fontSize: 18, color: remaining > 0 ? 'var(--accent)' : 'var(--green)' }}>
+            {fmt(remaining)}
+          </div>
+        </div>
       </div>
 
-      {/* Primary Layout Wrapper */}
-      <div className="w-full max-w-md bg-white/20 min-h-screen flex flex-col relative z-10 border-x border-gray-100 shadow-xl backdrop-blur-[2px]">
-        
-        {/* Top Status and Feature Header */}
-        <header className="sticky top-0 bg-white/80 backdrop-blur-md border-b border-gray-100 p-4 flex justify-between items-center z-20">
-          <div className="flex items-center gap-2">
-            <span className="w-8 h-8 rounded-xl bg-gradient-to-tr from-blue-600 to-indigo-500 flex items-center justify-center text-white text-sm font-black font-sans shadow-md">
-              P
-            </span>
-            <div>
-              <span className="text-sm font-black text-gray-900 tracking-tight font-sans block leading-none">PayTrack Simple</span>
-              <span className="text-[9px] text-gray-400 font-mono">WORKSPACE APP PREVIEW</span>
+      {/* Tabs */}
+      <div style={{
+        display: 'flex', gap: 4, padding: '20px 24px 0',
+        borderBottom: '1px solid var(--border)', marginBottom: 24
+      }}>
+        {TABS.map(t => (
+          <button key={t} onClick={() => setTab(t)} style={{
+            padding: '8px 16px', borderRadius: '8px 8px 0 0',
+            background: tab === t ? 'var(--surface)' : 'transparent',
+            color: tab === t ? 'var(--text)' : 'var(--muted)',
+            fontWeight: tab === t ? 600 : 400,
+            borderBottom: tab === t ? '2px solid var(--accent)' : '2px solid transparent',
+            fontSize: 13, textTransform: 'capitalize',
+            transition: 'all 0.15s',
+          }}>
+            {t}
+          </button>
+        ))}
+      </div>
+
+      <div style={{ padding: '0 24px' }}>
+
+        {/* ── Dashboard ── */}
+        {tab === 'dashboard' && (
+          <div>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginBottom: 20 }}>
+              {[
+                { label: 'Total Gross', value: fmt(totalGross), icon: <DollarSign size={16} />, color: 'var(--accent)' },
+                { label: 'Total Hours', value: `${totalHours.toFixed(2)}h`, icon: <Clock size={16} />, color: 'var(--accent2)' },
+                { label: 'Paid', value: fmt(totalPaid), icon: <Check size={16} />, color: 'var(--green)' },
+                { label: 'Expenses', value: fmt(totalExpenses), icon: <CreditCard size={16} />, color: 'var(--yellow)' },
+              ].map(card => (
+                <div key={card.label} style={{
+                  background: 'var(--surface)', borderRadius: 12, padding: '16px',
+                  border: '1px solid var(--border)'
+                }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: card.color, marginBottom: 8 }}>
+                    {card.icon}
+                    <span style={{ fontSize: 11, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>{card.label}</span>
+                  </div>
+                  <div style={{ fontSize: 22, fontWeight: 700 }}>{card.value}</div>
+                </div>
+              ))}
+            </div>
+
+            {/* Pay progress */}
+            <div style={{ background: 'var(--surface)', borderRadius: 12, padding: 20, border: '1px solid var(--border)', marginBottom: 20 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 12 }}>
+                <span style={{ fontWeight: 600 }}>Pay Progress</span>
+                <span style={{ color: 'var(--muted)', fontSize: 12 }}>
+                  {totalGross > 0 ? Math.round((totalPaid / totalGross) * 100) : 0}% paid
+                </span>
+              </div>
+              <div style={{ background: 'var(--surface2)', borderRadius: 99, height: 8, overflow: 'hidden' }}>
+                <div style={{
+                  background: 'linear-gradient(90deg, var(--accent), var(--accent2))',
+                  height: '100%', borderRadius: 99,
+                  width: `${totalGross > 0 ? Math.min(100, (totalPaid / totalGross) * 100) : 0}%`,
+                  transition: 'width 0.3s ease'
+                }} />
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 8, fontSize: 12, color: 'var(--muted)' }}>
+                <span>Paid: {fmt(totalPaid)}</span>
+                <span>Remaining: {fmt(remaining)}</span>
+              </div>
+            </div>
+
+            {/* Recent entries */}
+            <div style={{ background: 'var(--surface)', borderRadius: 12, padding: 20, border: '1px solid var(--border)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
+                <span style={{ fontWeight: 600 }}>Recent Entries</span>
+                <button onClick={() => { setTab('entries'); setShowAddEntry(true); }} style={{
+                  background: 'var(--accent)', color: '#fff', borderRadius: 8,
+                  padding: '6px 12px', fontSize: 12, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 4
+                }}>
+                  <Plus size={12} /> Add
+                </button>
+              </div>
+              {entries.slice(-3).reverse().map(e => (
+                <div key={e.id} style={{
+                  display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+                  padding: '10px 0', borderBottom: '1px solid var(--border)'
+                }}>
+                  <div>
+                    <div style={{ fontWeight: 500 }}>{e.date}</div>
+                    <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+                      {e.startTime}–{e.endTime} · {e.rate === 'alone' ? 'Alone' : 'Standard'}
+                    </div>
+                  </div>
+                  <div style={{ fontWeight: 600, color: 'var(--accent)' }}>
+                    {fmt(calcPay(e, settings, 0))}
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
+        )}
 
-          <div className="flex items-center gap-2">
-            {/* Quick Smart import icon trigger */}
-            <button
-              onClick={() => setActiveRoute('smart_import')}
-              title="Smart Notes Parser"
-              className={`p-2 rounded-xl border transition ${
-                activeRoute === 'smart_import' ? 'bg-blue-50 text-blue-600 border-blue-200' : 'bg-gray-50 text-gray-500 border-gray-100 hover:bg-gray-100'
-              }`}
-            >
-              <BrainCircuit className="w-4 h-4" />
-            </button>
-            {/* Quick Add log action icon trigger */}
-            <button
-              onClick={() => {
-                setEditingEntry(null);
-                setActiveRoute('add_entry');
-              }}
-              title="Add Work Log"
-              className={`p-2 rounded-xl border transition ${
-                activeRoute === 'add_entry' && !editingEntry ? 'bg-blue-50 text-blue-600 border-blue-200' : 'bg-blue-600 text-white border-blue-700 hover:bg-blue-700'
-              }`}
-            >
-              <PlusCircle className="w-4 h-4" />
-            </button>
+        {/* ── Entries ── */}
+        {tab === 'entries' && (
+          <div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
+              <h2 style={{ fontSize: 16, fontWeight: 600 }}>Work Entries</h2>
+              <button onClick={() => setShowAddEntry(true)} style={{
+                background: 'var(--accent)', color: '#fff', borderRadius: 8,
+                padding: '8px 16px', fontWeight: 600, fontSize: 13, display: 'flex', alignItems: 'center', gap: 6
+              }}>
+                <Plus size={14} /> Add Entry
+              </button>
+            </div>
+
+            {entries.length === 0 && (
+              <div style={{ textAlign: 'center', padding: '60px 0', color: 'var(--muted)' }}>
+                <Clock size={40} style={{ marginBottom: 12, opacity: 0.3 }} />
+                <p>No entries yet. Add your first work entry.</p>
+              </div>
+            )}
+
+            {[...entries].reverse().map(e => {
+              const hrs = parseHours(e.startTime, e.endTime, settings.rounding);
+              const pay = calcPay(e, settings, 0);
+              const expanded = expandedEntry === e.id;
+              return (
+                <div key={e.id} style={{
+                  background: 'var(--surface)', borderRadius: 12, marginBottom: 10,
+                  border: '1px solid var(--border)', overflow: 'hidden'
+                }}>
+                  <div
+                    onClick={() => setExpandedEntry(expanded ? null : e.id)}
+                    style={{
+                      display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+                      padding: '14px 16px', cursor: 'pointer'
+                    }}
+                  >
+                    <div>
+                      <div style={{ fontWeight: 600 }}>{e.date}</div>
+                      <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}>
+                        {e.startTime} – {e.endTime} · {hrs.toFixed(2)}h · {e.rate === 'alone' ? 'Alone ($' + settings.aloneRate + '/h)' : 'Standard ($' + settings.standardRate + '/h)'}
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                      <span style={{ fontWeight: 700, color: 'var(--accent)', fontSize: 16 }}>{fmt(pay)}</span>
+                      {expanded ? <ChevronUp size={14} color="var(--muted)" /> : <ChevronDown size={14} color="var(--muted)" />}
+                    </div>
+                  </div>
+
+                  {expanded && (
+                    <div style={{ padding: '0 16px 16px', borderTop: '1px solid var(--border)' }}>
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10, marginTop: 12, marginBottom: 12 }}>
+                        <div style={{ background: 'var(--surface2)', borderRadius: 8, padding: '10px 12px' }}>
+                          <div style={{ fontSize: 11, color: 'var(--muted)', marginBottom: 4 }}>Hours</div>
+                          <div style={{ fontWeight: 600 }}>{hrs.toFixed(2)}</div>
+                        </div>
+                        <div style={{ background: 'var(--surface2)', borderRadius: 8, padding: '10px 12px' }}>
+                          <div style={{ fontSize: 11, color: 'var(--muted)', marginBottom: 4 }}>Expenses</div>
+                          <div style={{ fontWeight: 600 }}>{fmt(e.expenses)}</div>
+                        </div>
+                        <div style={{ background: 'var(--surface2)', borderRadius: 8, padding: '10px 12px' }}>
+                          <div style={{ fontSize: 11, color: 'var(--muted)', marginBottom: 4 }}>Total</div>
+                          <div style={{ fontWeight: 600, color: 'var(--accent)' }}>{fmt(pay)}</div>
+                        </div>
+                      </div>
+                      {e.notes && (
+                        <div style={{ color: 'var(--muted)', fontSize: 12, marginBottom: 12 }}>
+                          <AlertCircle size={12} style={{ display: 'inline', marginRight: 4 }} />
+                          {e.notes}
+                        </div>
+                      )}
+                      <button onClick={() => setEntries(prev => prev.filter(x => x.id !== e.id))} style={{
+                        background: 'rgba(240,107,107,0.1)', color: 'var(--danger)', borderRadius: 8,
+                        padding: '7px 14px', fontSize: 12, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6,
+                        border: '1px solid rgba(240,107,107,0.2)'
+                      }}>
+                        <Trash2 size={12} /> Delete Entry
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
-        </header>
+        )}
 
-        {/* Core Main Viewport containing current screen template */}
-        <main className="flex-1 p-4 overflow-y-auto">
-          {renderActiveScreen()}
-        </main>
+        {/* ── Payments ── */}
+        {tab === 'payments' && (
+          <div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
+              <h2 style={{ fontSize: 16, fontWeight: 600 }}>Payments</h2>
+              <button onClick={() => setShowAddPayment(true)} style={{
+                background: 'var(--accent2)', color: '#0f1117', borderRadius: 8,
+                padding: '8px 16px', fontWeight: 600, fontSize: 13, display: 'flex', alignItems: 'center', gap: 6
+              }}>
+                <Plus size={14} /> Record Payment
+              </button>
+            </div>
 
-        {/* Global Bottom Navigation bar */}
-        <nav className="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-md bg-white/95 backdrop-blur-md border-t border-gray-100 px-2 py-3 flex justify-around items-center z-30 shadow-2xl rounded-t-3xl">
-          {/* Dashboard */}
-          <button
-            onClick={() => setActiveRoute('home')}
-            className={`flex flex-col items-center gap-1 transition ${
-              activeRoute === 'home' ? 'text-blue-600 font-extraboldScale' : 'text-gray-400 hover:text-gray-600'
-            }`}
-          >
-            <Home className="w-5 h-5" />
-            <span className="text-[10px] uppercase font-mono font-black tracking-wider">Home</span>
-          </button>
+            {/* Summary */}
+            <div style={{
+              background: 'var(--surface)', borderRadius: 12, padding: 20,
+              border: '1px solid var(--border)', marginBottom: 16,
+              display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 12
+            }}>
+              {[
+                { label: 'Gross Due', value: fmt(totalGross), color: 'var(--text)' },
+                { label: 'Total Paid', value: fmt(totalPaid), color: 'var(--green)' },
+                { label: 'Remaining', value: fmt(remaining), color: remaining > 0 ? 'var(--accent)' : 'var(--green)' },
+              ].map(s => (
+                <div key={s.label} style={{ textAlign: 'center' }}>
+                  <div style={{ fontSize: 11, color: 'var(--muted)', marginBottom: 6, textTransform: 'uppercase', letterSpacing: '0.05em' }}>{s.label}</div>
+                  <div style={{ fontWeight: 700, fontSize: 18, color: s.color }}>{s.value}</div>
+                </div>
+              ))}
+            </div>
 
-          {/* Work logs */}
-          <button
-            onClick={() => setActiveRoute('entries')}
-            className={`flex flex-col items-center gap-1 transition ${
-              activeRoute === 'entries' ? 'text-blue-600 font-extraboldScale' : 'text-gray-400 hover:text-gray-600'
-            }`}
-          >
-            <Calendar className="w-5 h-5" />
-            <span className="text-[10px] uppercase font-mono font-black tracking-wider font-bold">Logs</span>
-          </button>
+            {payments.length === 0 && (
+              <div style={{ textAlign: 'center', padding: '60px 0', color: 'var(--muted)' }}>
+                <BarChart2 size={40} style={{ marginBottom: 12, opacity: 0.3 }} />
+                <p>No payments recorded yet.</p>
+              </div>
+            )}
 
-          {/* Calculator Range summary */}
-          <button
-            onClick={() => setActiveRoute('summary')}
-            className={`flex flex-col items-center gap-1 transition ${
-              activeRoute === 'summary' ? 'text-blue-600 font-extraboldScale' : 'text-gray-400 hover:text-gray-600'
-            }`}
-          >
-            <PieChart className="w-5 h-5" />
-            <span className="text-[10px] uppercase font-mono font-black tracking-wider font-bold">Calc</span>
-          </button>
+            {[...payments].reverse().map(p => (
+              <div key={p.id} style={{
+                background: 'var(--surface)', borderRadius: 12, padding: '14px 16px',
+                border: '1px solid var(--border)', marginBottom: 10,
+                display: 'flex', alignItems: 'center', justifyContent: 'space-between'
+              }}>
+                <div>
+                  <div style={{ fontWeight: 600 }}>{p.date}</div>
+                  <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}>{p.note || 'Payment received'}</div>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                  <span style={{ fontWeight: 700, color: 'var(--green)', fontSize: 16 }}>{fmt(p.amount)}</span>
+                  <button onClick={() => setPayments(prev => prev.filter(x => x.id !== p.id))} style={{
+                    background: 'rgba(240,107,107,0.1)', color: 'var(--danger)', borderRadius: 6,
+                    padding: '5px', display: 'flex', border: '1px solid rgba(240,107,107,0.2)'
+                  }}>
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
 
-          {/* Payments tracker */}
-          <button
-            onClick={() => setActiveRoute('payments')}
-            className={`flex flex-col items-center gap-1 transition ${
-              activeRoute === 'payments' ? 'text-blue-600 font-extraboldScale' : 'text-gray-400 hover:text-gray-600'
-            }`}
-          >
-            <DollarSign className="w-5 h-5" />
-            <span className="text-[10px] uppercase font-mono font-black tracking-wider">Wages</span>
-          </button>
-
-          {/* Settings */}
-          <button
-            onClick={() => setActiveRoute('settings')}
-            className={`flex flex-col items-center gap-1 transition ${
-              activeRoute === 'settings' ? 'text-blue-600 font-extraboldScale' : 'text-gray-400 hover:text-gray-600'
-            }`}
-          >
-            <SettingsIcon className="w-5 h-5" />
-            <span className="text-[10px] uppercase font-mono font-black tracking-wider">Setup</span>
-          </button>
-        </nav>
-
+        {/* ── Settings ── */}
+        {tab === 'settings' && (
+          <div>
+            <h2 style={{ fontSize: 16, fontWeight: 600, marginBottom: 20 }}>Settings</h2>
+            <div style={{ background: 'var(--surface)', borderRadius: 12, padding: 20, border: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 16 }}>
+              {([
+                ['Standard Rate ($/hr)', 'standardRate'],
+                ['Alone Rate ($/hr)', 'aloneRate'],
+                ['Overtime After (hrs/week)', 'overtimeAfter'],
+                ['Overtime Multiplier', 'overtimeMultiplier'],
+              ] as [string, keyof Settings][]).map(([label, key]) => (
+                <Field key={key} label={label}>
+                  <input
+                    type="number"
+                    style={inputStyle}
+                    value={settings[key] as number}
+                    onChange={e => setSettings(prev => ({ ...prev, [key]: parseFloat(e.target.value) || 0 }))}
+                    step="0.5"
+                  />
+                </Field>
+              ))}
+              <Field label="Hour Rounding">
+                <select
+                  style={inputStyle}
+                  value={settings.rounding}
+                  onChange={e => setSettings(prev => ({ ...prev, rounding: e.target.value as Settings['rounding'] }))}
+                >
+                  <option value="exact">Exact</option>
+                  <option value="two">2 Decimal Places</option>
+                  <option value="quarter">Quarter Hour (15 min)</option>
+                </select>
+              </Field>
+            </div>
+          </div>
+        )}
       </div>
+
+      {/* ── Bottom Nav ── */}
+      <div style={{
+        position: 'fixed', bottom: 0, left: 0, right: 0,
+        background: 'var(--surface)', borderTop: '1px solid var(--border)',
+        display: 'flex', justifyContent: 'center'
+      }}>
+        <div style={{ display: 'flex', maxWidth: 720, width: '100%' }}>
+          {([
+            ['dashboard', <BarChart2 size={18} />],
+            ['entries', <Clock size={18} />],
+            ['payments', <DollarSign size={18} />],
+            ['settings', <Settings size={18} />],
+          ] as [Tab, React.ReactNode][]).map(([t, icon]) => (
+            <button key={t} onClick={() => setTab(t)} style={{
+              flex: 1, padding: '14px 0', display: 'flex', flexDirection: 'column',
+              alignItems: 'center', gap: 4, background: 'transparent',
+              color: tab === t ? 'var(--accent)' : 'var(--muted)',
+              fontSize: 10, textTransform: 'capitalize', fontWeight: tab === t ? 600 : 400,
+            }}>
+              {icon}
+              {t}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* ── Add Entry Modal ── */}
+      {showAddEntry && (
+        <Modal title="Add Work Entry" onClose={() => setShowAddEntry(false)}>
+          <Field label="Date">
+            <input type="date" style={inputStyle} value={newEntry.date}
+              onChange={e => setNewEntry(p => ({ ...p, date: e.target.value }))} />
+          </Field>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+            <Field label="Start Time">
+              <input type="time" style={inputStyle} value={newEntry.startTime}
+                onChange={e => setNewEntry(p => ({ ...p, startTime: e.target.value }))} />
+            </Field>
+            <Field label="End Time">
+              <input type="time" style={inputStyle} value={newEntry.endTime}
+                onChange={e => setNewEntry(p => ({ ...p, endTime: e.target.value }))} />
+            </Field>
+          </div>
+          <Field label="Rate Type">
+            <select style={inputStyle} value={newEntry.rate}
+              onChange={e => setNewEntry(p => ({ ...p, rate: e.target.value as 'standard' | 'alone' }))}>
+              <option value="standard">Standard (${settings.standardRate}/hr)</option>
+              <option value="alone">Alone (${settings.aloneRate}/hr)</option>
+            </select>
+          </Field>
+          <Field label="Expenses ($)">
+            <input type="number" style={inputStyle} value={newEntry.expenses} min={0} step={0.01}
+              onChange={e => setNewEntry(p => ({ ...p, expenses: parseFloat(e.target.value) || 0 }))} />
+          </Field>
+          <Field label="Notes">
+            <input type="text" style={inputStyle} value={newEntry.notes} placeholder="Optional"
+              onChange={e => setNewEntry(p => ({ ...p, notes: e.target.value }))} />
+          </Field>
+          <div style={{ display: 'flex', gap: 10, marginTop: 8 }}>
+            <button onClick={() => setShowAddEntry(false)} style={{
+              flex: 1, padding: '10px', borderRadius: 8, background: 'var(--surface2)',
+              color: 'var(--muted)', fontWeight: 600
+            }}>Cancel</button>
+            <button onClick={handleAddEntry} style={{
+              flex: 2, padding: '10px', borderRadius: 8, background: 'var(--accent)',
+              color: '#fff', fontWeight: 600
+            }}>Save Entry</button>
+          </div>
+        </Modal>
+      )}
+
+      {/* ── Add Payment Modal ── */}
+      {showAddPayment && (
+        <Modal title="Record Payment" onClose={() => setShowAddPayment(false)}>
+          <Field label="Date">
+            <input type="date" style={inputStyle} value={newPayment.date}
+              onChange={e => setNewPayment(p => ({ ...p, date: e.target.value }))} />
+          </Field>
+          <Field label="Amount ($)">
+            <input type="number" style={inputStyle} value={newPayment.amount} placeholder="0.00"
+              onChange={e => setNewPayment(p => ({ ...p, amount: e.target.value }))} />
+          </Field>
+          <Field label="Note">
+            <input type="text" style={inputStyle} value={newPayment.note} placeholder="Optional"
+              onChange={e => setNewPayment(p => ({ ...p, note: e.target.value }))} />
+          </Field>
+          <div style={{ display: 'flex', gap: 10, marginTop: 8 }}>
+            <button onClick={() => setShowAddPayment(false)} style={{
+              flex: 1, padding: '10px', borderRadius: 8, background: 'var(--surface2)',
+              color: 'var(--muted)', fontWeight: 600
+            }}>Cancel</button>
+            <button onClick={handleAddPayment} style={{
+              flex: 2, padding: '10px', borderRadius: 8, background: 'var(--accent2)',
+              color: '#0f1117', fontWeight: 600
+            }}>Save Payment</button>
+          </div>
+        </Modal>
+      )}
     </div>
   );
 }

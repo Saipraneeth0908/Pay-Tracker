@@ -1,6 +1,0 @@
-{
-  "name": "PayTrack Simple",
-  "description": "An offline-friendly daily work hours and pay tracking application, featuring split shifts, alone-shift rates, miscellaneous amounts, payments, smart raw text parsing, custom export options (CSV, Excel-compatible, PDF), and a Local Room Database.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}
